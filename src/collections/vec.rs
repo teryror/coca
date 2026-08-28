@@ -422,13 +422,18 @@ impl<T, S: Storage<ArrayLayout<T>>, I: Capacity> Vec<T, S, I> {
             return;
         }
 
-        for i in new_len..old_len {
-            unsafe {
-                mut_ptr_at_index(&mut self.buf, i).drop_in_place();
-            }
-        }
-
+        // Commit the new length before destroying anything: an element's
+        // destructor may unwind, and the vector must not be left claiming
+        // ownership of values that have already been destroyed.
         self.len = len;
+
+        unsafe {
+            let tail = ptr::slice_from_raw_parts_mut(
+                mut_ptr_at_index(&mut self.buf, new_len),
+                old_len - new_len,
+            );
+            ptr::drop_in_place(tail);
+        }
     }
 
     /// Clears the vector, dropping all values.
@@ -1909,5 +1914,45 @@ mod tests {
                 assert_eq!(clone, original);
             }
         }
+    }
+
+    /// `Vec::truncate` must not leave the vector claiming ownership of
+    /// elements it has already destroyed.
+    ///
+    /// The method destroys the tail elements one by one and commits the new
+    /// length only afterwards. An element's destructor is user-controlled and
+    /// may unwind; if it does, the length is never updated, and `Drop for Vec`
+    /// destroys the whole `0..old_len` range a second time.
+    #[test]
+    fn truncate_is_panic_safe() {
+        use crate::test_utils::*;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let drop_count = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut backing_region = [
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+            ];
+
+            let mut vec = SliceVec::<Droppable<usize>>::from(&mut backing_region[..]);
+            vec.push(drop_count.new_droppable(0));
+            vec.push(drop_count.new_droppable(1).panic_on_drop());
+            vec.push(drop_count.new_droppable(2));
+
+            vec.truncate(1);
+        }));
+
+        assert!(
+            result.is_err(),
+            "the element at index 1 must have unwound out of `truncate`"
+        );
+        assert_eq!(
+            drop_count.dropped(),
+            3,
+            "each of the three elements must be destroyed exactly once"
+        );
     }
 }

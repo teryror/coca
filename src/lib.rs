@@ -215,6 +215,9 @@ impl CapacityError {
 pub type Result<T> = core::result::Result<T, CapacityError>;
 
 #[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
 mod test_utils {
     use core::cell::Cell;
 
@@ -245,6 +248,7 @@ mod test_utils {
         pub(crate) fn new_droppable<T>(&self, value: T) -> Droppable<'_, T> {
             Droppable {
                 counter: self,
+                panic_on_drop: false,
                 value,
             }
         }
@@ -257,13 +261,32 @@ mod test_utils {
     #[derive(Debug)]
     pub(crate) struct Droppable<'a, T = ()> {
         counter: &'a DropCounter,
+        panic_on_drop: bool,
         pub value: T,
+    }
+
+    impl<'a, T> Droppable<'a, T> {
+        /// Makes this value's destructor unwind after it has been counted.
+        ///
+        /// Used to check that a collection stays consistent when a
+        /// user-supplied destructor panics part-way through an operation.
+        pub(crate) fn panic_on_drop(mut self) -> Self {
+            self.panic_on_drop = true;
+            self
+        }
     }
 
     impl<'a, T> Drop for Droppable<'a, T> {
         fn drop(&mut self) {
             let new_drop_count = self.counter.drop_count.get() + 1;
             self.counter.drop_count.set(new_drop_count);
+
+            if self.panic_on_drop {
+                // Disarm first: a panic escaping a destructor that is itself
+                // running during an unwind aborts the process.
+                self.panic_on_drop = false;
+                panic!("Droppable::drop panicked on purpose");
+            }
         }
     }
 }
