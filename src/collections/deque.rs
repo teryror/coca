@@ -2254,23 +2254,24 @@ mod tests {
 
             let mut deque =
                 crate::collections::SliceDeque::<Droppable<usize>>::from(&mut backing_region[..]);
-            deque.push_front(drop_count.new_droppable(0));
+            deque.push_back(drop_count.new_droppable(0));
             deque.push_back(drop_count.new_droppable(1));
             deque.push_back(drop_count.new_droppable(2));
+            deque.push_back(drop_count.new_droppable(3));
 
             // No destructor needs to panic: the predicate alone is enough.
-            // By the time it unwinds, element 0 has been compacted, so the
-            // value exists in two slots.
+            // Element 0 is dropped, so elements 1 and 2 are compacted one slot
+            // towards the front before the predicate unwinds on element 3.
             deque.retain(|x| {
-                assert!(x.value < 2, "the predicate unwound");
-                true
+                assert!(x.value != 3, "the predicate unwound");
+                x.value != 0
             });
         }));
 
         assert!(result.is_err(), "the predicate must have unwound");
         assert_eq!(
             drop_count.dropped(),
-            3,
+            4,
             "each element must be destroyed exactly once"
         );
     }
