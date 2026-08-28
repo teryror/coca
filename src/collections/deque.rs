@@ -424,15 +424,29 @@ impl<T, S: Storage<ArrayLayout<T>>, I: Capacity> Deque<T, S, I> {
             return;
         }
 
-        for i in new_len..old_len {
-            let idx = i % self.capacity();
-            let ptr = self.buf.get_mut_ptr().cast::<T>();
-            unsafe {
-                ptr.add(idx).drop_in_place();
+        let capacity = self.capacity();
+        // Logical indices are offset by `front`; see `physical_index`.
+        let start = (self.front.as_usize() + new_len) % capacity;
+        let count = old_len - new_len;
+
+        // Commit the new length before destroying anything: an element's
+        // destructor may unwind, and the deque must not be left claiming
+        // ownership of values that have already been destroyed.
+        self.len = len;
+
+        unsafe {
+            let base = self.buf.get_mut_ptr().cast::<T>();
+
+            // The removed range may wrap around the end of the buffer. Drop
+            // each contiguous run as a slice, so that a panicking destructor
+            // does not leak the elements that follow it.
+            let head = count.min(capacity - start);
+            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(base.add(start), head));
+
+            if head < count {
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(base, count - head));
             }
         }
-
-        self.len = len;
     }
 
     /// Clears the `Deque`, dropping all values.
@@ -840,29 +854,77 @@ impl<T, S: Storage<ArrayLayout<T>>, I: Capacity> Deque<T, S, I> {
         F: FnMut(&T) -> bool,
     {
         let capacity = self.capacity();
+        let front = self.front.as_usize();
         let old_len = self.len();
-        let mut new_len = 0;
 
-        for i in 0..old_len {
-            let idx = i % capacity;
-            let src = ptr_at_index(&self.buf, idx);
-            let retain = f(unsafe { &*src });
+        /// Restores the deque to a consistent state when `f` or a destructor
+        /// unwinds: the elements that were kept stay at the front, and the
+        /// ones that have not been visited yet are moved up behind them so
+        /// that they are neither leaked nor destroyed twice.
+        struct Guard<'a, T, S: Storage<ArrayLayout<T>>, I: Capacity> {
+            deque: &'a mut Deque<T, S, I>,
+            visited: usize,
+            kept: usize,
+            old_len: usize,
+        }
 
-            if retain {
-                let dst = mut_ptr_at_index(&mut self.buf, new_len % capacity);
-                unsafe {
-                    core::ptr::copy(src, dst, 1);
+        impl<T, S: Storage<ArrayLayout<T>>, I: Capacity> Drop for Guard<'_, T, S, I> {
+            fn drop(&mut self) {
+                let capacity = self.deque.capacity();
+                let front = self.deque.front.as_usize();
+
+                // Compact the unvisited tail up behind the kept elements.
+                for i in self.visited..self.old_len {
+                    let src = (front + i) % capacity;
+                    let dst = (front + self.kept) % capacity;
+                    if src != dst {
+                        unsafe {
+                            let base = self.deque.buf.get_mut_ptr().cast::<T>();
+                            core::ptr::copy_nonoverlapping(base.add(src), base.add(dst), 1);
+                        }
+                    }
+                    self.kept += 1;
                 }
-                new_len += 1;
-            } else {
-                let to_drop = mut_ptr_at_index(&mut self.buf, idx);
-                unsafe {
-                    core::ptr::drop_in_place(to_drop);
-                }
+
+                self.deque.len = I::from_usize(self.kept);
             }
         }
 
-        self.len = I::from_usize(new_len);
+        let mut guard = Guard {
+            deque: self,
+            visited: 0,
+            kept: 0,
+            old_len,
+        };
+
+        for i in 0..old_len {
+            // Logical indices are offset by `front`; see `physical_index`.
+            let idx = (front + i) % capacity;
+            let src = ptr_at_index(&guard.deque.buf, idx);
+
+            // `f` may unwind. Until it returns, this element is neither kept
+            // nor removed, so the guard must still account for it.
+            if f(unsafe { &*src }) {
+                let dst_idx = (front + guard.kept) % capacity;
+                if dst_idx != idx {
+                    unsafe {
+                        let base = guard.deque.buf.get_mut_ptr().cast::<T>();
+                        core::ptr::copy_nonoverlapping(base.add(idx), base.add(dst_idx), 1);
+                    }
+                }
+                guard.kept += 1;
+                guard.visited = i + 1;
+            } else {
+                // Mark the element as consumed before destroying it: its
+                // destructor may unwind, and the guard must not move a slot
+                // that no longer holds a live value.
+                guard.visited = i + 1;
+                unsafe {
+                    let base = guard.deque.buf.get_mut_ptr().cast::<T>();
+                    core::ptr::drop_in_place(base.add(idx));
+                }
+            }
+        }
     }
 
     fn rotate_left_inner(&mut self, mid: usize) {
@@ -2075,5 +2137,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Probe: does `truncate` account for the deque's `front` offset?
+    #[test]
+    fn truncate_respects_front() {
+        use crate::test_utils::*;
+
+        let drop_count = DropCounter::new();
+
+        {
+            let mut backing_region = [
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+            ];
+
+            let mut deque =
+                crate::collections::SliceDeque::<Droppable<usize>>::from(&mut backing_region[..]);
+            // Wraps the front around to the end of the buffer.
+            deque.push_front(drop_count.new_droppable(0));
+            deque.push_back(drop_count.new_droppable(1));
+            assert_eq!(deque.len(), 2);
+
+            deque.truncate(1);
+            assert_eq!(deque.len(), 1);
+            assert_eq!(deque[0].value, 0, "the front element must survive");
+        }
+
+        assert_eq!(
+            drop_count.dropped(),
+            2,
+            "each element must be destroyed exactly once"
+        );
+    }
+
+    /// Probe: does `retain` account for the deque's `front` offset?
+    #[test]
+    fn retain_respects_front() {
+        let mut backing_region = [core::mem::MaybeUninit::<i32>::uninit(); 4];
+        let mut deque = crate::collections::SliceDeque::<i32>::from(&mut backing_region[..]);
+
+        // Wraps the front around to the end of the buffer.
+        deque.push_front(10);
+        deque.push_back(20);
+        deque.push_back(30);
+        assert_eq!(deque.as_slices(), (&[10][..], &[20, 30][..]));
+
+        let mut seen = std::vec::Vec::new();
+        deque.retain(|&x| {
+            seen.push(x);
+            x != 10
+        });
+
+        assert_eq!(seen, [10, 20, 30], "the predicate must see every element, once");
+        assert_eq!(deque.len(), 2);
+        assert_eq!(deque.get(0), Some(&20));
+        assert_eq!(deque.get(1), Some(&30));
+    }
+
+        /// `Deque::truncate` must not leave the deque claiming ownership of
+    /// elements it has already destroyed.
+    #[test]
+    fn truncate_is_panic_safe() {
+        use crate::test_utils::*;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let drop_count = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut backing_region = [
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+            ];
+
+            let mut deque =
+                crate::collections::SliceDeque::<Droppable<usize>>::from(&mut backing_region[..]);
+            deque.push_front(drop_count.new_droppable(0));
+            deque.push_back(drop_count.new_droppable(1).panic_on_drop());
+            deque.push_back(drop_count.new_droppable(2));
+
+            deque.truncate(1);
+        }));
+
+        assert!(
+            result.is_err(),
+            "the element at index 1 must have unwound out of `truncate`"
+        );
+        assert_eq!(
+            drop_count.dropped(),
+            3,
+            "each element must be destroyed exactly once"
+        );
+    }
+
+    /// `Deque::retain` must not leave the deque claiming ownership of an
+    /// element that has been destroyed, or of a slot that a compaction has
+    /// duplicated.
+    #[test]
+    fn retain_is_panic_safe() {
+        use crate::test_utils::*;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let drop_count = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut backing_region = [
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+                core::mem::MaybeUninit::<Droppable<usize>>::uninit(),
+            ];
+
+            let mut deque =
+                crate::collections::SliceDeque::<Droppable<usize>>::from(&mut backing_region[..]);
+            deque.push_front(drop_count.new_droppable(0));
+            deque.push_back(drop_count.new_droppable(1));
+            deque.push_back(drop_count.new_droppable(2));
+
+            // No destructor needs to panic: the predicate alone is enough.
+            // By the time it unwinds, element 0 has been compacted, so the
+            // value exists in two slots.
+            deque.retain(|x| {
+                assert!(x.value < 2, "the predicate unwound");
+                true
+            });
+        }));
+
+        assert!(result.is_err(), "the predicate must have unwound");
+        assert_eq!(
+            drop_count.dropped(),
+            3,
+            "each element must be destroyed exactly once"
+        );
     }
 }
