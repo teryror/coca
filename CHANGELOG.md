@@ -10,6 +10,14 @@
 ## Bugfixes
 
 - Relax unnecessarily strict trait bounds on `{AllocVec, AllocDeque, AllocHeap}::{with_capacity, clone}`.
+- Fix `Deque::{truncate, retain}` addressing the ring buffer without accounting
+  for the front offset, which corrupted deques that had ever been pushed to at
+  the front.
+- Make `Vec::{truncate, clear}`, `Deque::{truncate, clear, retain}`,
+  `ListMap::{clear, remove}`, `PackedPool::clear`, `UnitCache::clear`,
+  `LruCache2::get_or_insert_with` and `DirectPool::try_insert_with_handle`
+  panic-safe; a user-supplied destructor, predicate or closure that unwinds no
+  longer leaves the collection claiming values it does not own.
 
 # 0.3.0 (2022-03-04)
 ## Breaking Changes
