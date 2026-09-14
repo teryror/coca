@@ -288,10 +288,15 @@ where
 
     /// Sets all `Some` values in the group to `None`.
     pub fn clear(&mut self) {
-        unsafe {
-            T::drop_all_in_place(&mut self.value, self.flags.into());
-        }
+        // Retire the flags before destroying. `drop_all_in_place` runs each
+        // value's `Drop`, which may unwind; if `self.flags` were cleared
+        // afterwards it would still be set, and `Drop for OptionGroup` would
+        // run `drop_all_in_place` again over the same bits.
+        let flags = self.flags;
         self.flags = F::ZERO;
+        unsafe {
+            T::drop_all_in_place(&mut self.value, flags.into());
+        }
     }
 }
 
@@ -1413,5 +1418,38 @@ mod test {
 
         drop(option_array);
         assert_eq!(drop_counter.dropped(), 6);
+    }
+
+    /// `OptionGroup::clear` must not leave the group claiming ownership of
+    /// values it has already destroyed.
+    ///
+    /// The method destroys every `Some` value and clears the flag word only
+    /// afterwards. A destructor is user-controlled and may unwind; if it does,
+    /// the flags stay set, and `Drop for OptionGroup` runs `drop_all_in_place`
+    /// a second time over the same bits.
+    #[test]
+    fn clear_is_panic_safe() {
+        use crate::test_utils::*;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let drop_counter = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut option_tuple: OptionGroup8<(Droppable, Droppable)> = OptionGroup8::empty();
+            option_tuple.insert_0(drop_counter.new_droppable(()));
+            option_tuple.insert_1(drop_counter.new_droppable(()).panic_on_drop());
+
+            option_tuple.clear();
+        }));
+
+        assert!(
+            result.is_err(),
+            "the stored value's destructor must have unwound out of `clear`"
+        );
+        assert_eq!(
+            drop_counter.dropped(),
+            2,
+            "each stored value must be destroyed exactly once"
+        );
     }
 }
