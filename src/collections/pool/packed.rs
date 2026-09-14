@@ -650,10 +650,14 @@ impl<T, S: Storage<PackedPoolLayout<T, H>>, H: Handle> PackedPool<T, S, H> {
     /// assert!(pool.is_empty());
     /// ```
     pub fn clear(&mut self) {
-        for packed_index in 0..self.len() {
-            unsafe {
-                self.values_mut_ptr().add(packed_index).drop_in_place();
+        let old_len = self.len();
 
+        // Recycle every slot before destroying anything: a value's destructor
+        // may unwind, and `Drop for PackedPool` calls this method again. The
+        // pool must already describe its emptied state by then, or the loop is
+        // re-entered over a stale length and every value is destroyed twice.
+        for packed_index in 0..old_len {
+            unsafe {
                 let (index, _) = self.handles_ptr().add(packed_index).read().into_raw_parts();
                 *self.counters_mut().add(index) += 1;
 
@@ -664,6 +668,11 @@ impl<T, S: Storage<PackedPoolLayout<T, H>>, H: Handle> PackedPool<T, S, H> {
         }
 
         self.len = H::Index::from_usize(0);
+
+        unsafe {
+            let values = self.values_mut_ptr();
+            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(values, old_len));
+        }
     }
 
     /// Creates an iterator visiting all handle-value pairs in arbitrary order,
@@ -1294,5 +1303,41 @@ mod tests {
         test_layout::<[u8; 25], DefaultHandle, 20>();
         test_layout::<u128, DefaultHandle, 40>();
         test_layout::<crate::collections::ArenaDeque<u8>, DefaultHandle, 80>();
+    }
+
+    /// `PackedPool::clear` must not leave the pool claiming ownership of
+    /// values it has already destroyed.
+    ///
+    /// The method destroys each value and recycles its slot in the same loop,
+    /// committing the new length only afterwards. A value's destructor is
+    /// user-controlled and may unwind; if it does, the length is never
+    /// updated, and `Drop for PackedPool` calls `clear` again, re-entering the
+    /// same loop over a stale length.
+    #[test]
+    fn clear_is_panic_safe() {
+        use crate::collections::PackedInlinePool;
+        use crate::test_utils::*;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let drop_count = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut pool = PackedInlinePool::<Droppable<usize>, 4>::new();
+            pool.insert(drop_count.new_droppable(0));
+            pool.insert(drop_count.new_droppable(1).panic_on_drop());
+            pool.insert(drop_count.new_droppable(2));
+
+            pool.clear();
+        }));
+
+        assert!(
+            result.is_err(),
+            "the value at packed index 1 must have unwound out of `clear`"
+        );
+        assert_eq!(
+            drop_count.dropped(),
+            3,
+            "each stored value must be destroyed exactly once"
+        );
     }
 }

@@ -327,18 +327,25 @@ impl<T, S: Storage<DirectPoolLayout<T, H>>, H: Handle> DirectPool<T, S, H> {
             return None;
         }
 
-        self.len = H::Index::from_usize(self.len() + 1);
         unsafe {
             let gen_count_ptr = self.gen_counts_mut().add(insert_position);
             let gen_count = gen_count_ptr.read().wrapping_add(1) & H::MAX_GENERATION;
             debug_assert_eq!(gen_count % 2, 1);
-            gen_count_ptr.write(gen_count);
+
+            let handle = H::new(insert_position, gen_count);
+
+            // Run the user-supplied closure before touching the pool: it may
+            // unwind, and marking the slot occupied first would leave the pool
+            // claiming ownership of memory that was never initialized.
+            let item = f(handle);
 
             let slot = self.slots_mut().add(insert_position);
             self.next_free_slot = (*slot).next_free_slot;
-            let handle = H::new(insert_position, gen_count);
+            (*slot).item = ManuallyDrop::new(item);
 
-            (*slot).item = ManuallyDrop::new(f(handle));
+            gen_count_ptr.write(gen_count);
+            self.len = H::Index::from_usize(self.len() + 1);
+
             Some(handle)
         }
     }
@@ -1310,5 +1317,38 @@ mod tests {
 
         pool.drain();
         assert_eq!(drop_count.dropped() as u64, inserted);
+    }
+
+    /// `DirectPool::try_insert_with_handle` must not mark a slot as occupied
+    /// before the value that fills it exists.
+    ///
+    /// The method bumps the length and makes the slot's generation counter odd
+    /// — the pool's encoding of "this slot holds a live value" — before calling
+    /// the user-supplied closure. If the closure unwinds, the slot is left
+    /// uninitialized while the pool still claims it, and `Drop for DirectPool`
+    /// destroys that uninitialized memory.
+    #[test]
+    fn try_insert_with_handle_is_panic_safe() {
+        use crate::collections::DirectInlinePool;
+        use crate::test_utils::*;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let drop_count = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut pool = DirectInlinePool::<Droppable<usize>, 4>::new();
+            pool.insert(drop_count.new_droppable(0));
+
+            pool.insert_with_handle(|_| -> Droppable<'_, usize> {
+                panic!("the filler closure unwound");
+            });
+        }));
+
+        assert!(result.is_err(), "the filler closure must have unwound");
+        assert_eq!(
+            drop_count.dropped(),
+            1,
+            "only the one value that was actually stored may be destroyed"
+        );
     }
 }

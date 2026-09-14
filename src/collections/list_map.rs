@@ -318,16 +318,20 @@ impl<K, V, S: Storage<ListMapLayout<K, V>>, I: Capacity> ListMap<K, V, S, I> {
     /// assert!(map.is_empty());
     /// ```
     pub fn clear(&mut self) {
+        let old_len = self.len();
+
+        // Commit the new length before destroying anything: a destructor may
+        // unwind, and `Drop for ListMap` calls this method again. Without the
+        // early commit it would re-enter this loop over a stale length and
+        // destroy every entry a second time.
+        self.len = I::from_usize(0);
+
         unsafe {
             let keys = self.buf.get_mut_ptr().cast::<K>();
             let values = self.buf.get_mut_ptr().add(self.values_offset()).cast::<V>();
 
-            for i in 0..self.len() {
-                keys.add(i).drop_in_place();
-                values.add(i).drop_in_place();
-            }
-
-            self.len = I::from_usize(0);
+            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(keys, old_len));
+            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(values, old_len));
         }
     }
 
@@ -590,11 +594,13 @@ impl<K, V, S: Storage<ListMapLayout<K, V>>, I: Capacity> ListMap<K, V, S, I> {
 
         unsafe {
             let buf_ptr = self.buf.get_mut_ptr();
-
             let keys = buf_ptr.cast::<K>();
-            keys.add(idx).drop_in_place();
-
             let values = buf_ptr.add(self.values_offset()).cast::<V>();
+
+            // Move both halves of the entry out and back-fill the hole before
+            // running any user code: the key's destructor may unwind, and the
+            // map must already describe its post-removal state by then.
+            let removed_key = keys.add(idx).read();
             let result = values.add(idx).read();
 
             if idx != new_len {
@@ -603,6 +609,10 @@ impl<K, V, S: Storage<ListMapLayout<K, V>>, I: Capacity> ListMap<K, V, S, I> {
             }
 
             self.len = I::from_usize(new_len);
+
+            // The map no longer owns the key, so an unwind here is harmless.
+            drop(removed_key);
+
             Some(result)
         }
     }
@@ -1721,5 +1731,94 @@ where
 {
     fn drop(&mut self) {
         self.for_each(drop);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::collections::InlineListMap;
+    use crate::test_utils::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// A key that borrows as `usize` so `remove` can be called with a plain
+    /// index, while the key itself carries a destructor that can unwind.
+    #[derive(Debug)]
+    struct Key<'a>(Droppable<'a, usize>);
+
+    impl core::borrow::Borrow<usize> for Key<'_> {
+        fn borrow(&self) -> &usize {
+            &self.0.value
+        }
+    }
+
+    impl PartialEq for Key<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.value == other.0.value
+        }
+    }
+
+    impl Eq for Key<'_> {}
+
+    /// `ListMap::clear` must not leave the map claiming ownership of entries
+    /// it has already destroyed.
+    ///
+    /// The method destroys every key and value and zeroes the length only
+    /// afterwards. A value's destructor is user-controlled and may unwind; if
+    /// it does, the length is never updated, and `Drop for ListMap` calls
+    /// `clear` again, re-entering the same loop over a stale length.
+    #[test]
+    fn clear_is_panic_safe() {
+        let drop_count = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut map = InlineListMap::<usize, Droppable<usize>, 4>::new();
+            map.insert(0, drop_count.new_droppable(0));
+            map.insert(1, drop_count.new_droppable(1).panic_on_drop());
+            map.insert(2, drop_count.new_droppable(2));
+
+            map.clear();
+        }));
+
+        assert!(
+            result.is_err(),
+            "the value at index 1 must have unwound out of `clear`"
+        );
+        assert_eq!(
+            drop_count.dropped(),
+            3,
+            "each stored value must be destroyed exactly once"
+        );
+    }
+
+    /// `ListMap::remove` must not leave the map claiming ownership of the key
+    /// it has already destroyed.
+    ///
+    /// The method destroys the key at the removed index, reads the value out,
+    /// back-fills the hole from the last entry, and decrements the length only
+    /// afterwards. If the key's destructor unwinds, the length still counts
+    /// the removed entry, and `Drop for ListMap` destroys that key a second
+    /// time.
+    #[test]
+    fn remove_is_panic_safe() {
+        let drop_count = DropCounter::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut map = InlineListMap::<Key<'_>, usize, 4>::new();
+            map.insert(Key(drop_count.new_droppable(0)), 0);
+            map.insert(Key(drop_count.new_droppable(1).panic_on_drop()), 1);
+            map.insert(Key(drop_count.new_droppable(2)), 2);
+
+            map.remove(&1usize);
+        }));
+
+        assert!(
+            result.is_err(),
+            "the removed key's destructor must have unwound"
+        );
+        assert_eq!(
+            drop_count.dropped(),
+            3,
+            "each stored key must be destroyed exactly once"
+        );
     }
 }
