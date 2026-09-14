@@ -15,7 +15,8 @@
   the front.
 - Make `Vec::{truncate, clear}`, `Deque::{truncate, clear, retain}`,
   `ListMap::{clear, remove}`, `PackedPool::clear`, `UnitCache::clear`,
-  `LruCache2::get_or_insert_with` and `DirectPool::try_insert_with_handle`
+  `LruCache2::get_or_insert_with`, `OptionGroup::clear` and
+  `DirectPool::try_insert_with_handle`
   panic-safe; a user-supplied destructor, predicate or closure that unwinds no
   longer leaves the collection claiming values it does not own.
 
